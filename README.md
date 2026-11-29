@@ -107,8 +107,9 @@ host is `api.liskov.proof.computer` — the flat apex `liskov.proof.computer` wa
 withdrawn and no longer resolves.
 
 After the first successful challenge-response, the daemon stores a
-`*.ready.json` binding beside the keystore and reconnects with the bound
-`org/app/address` path instead of reusing the single-use pairing token.
+`*.ready.json` binding beside the keystore. A fresh pairing token replaces
+that saved binding. Restarting with a token that was already used reconnects
+on the binding.
 
 Config can also be supplied as JSON via `--config`. CLI flags override
 environment variables, which override config-file values. Supported fields are

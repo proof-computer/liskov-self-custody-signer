@@ -283,6 +283,7 @@ pub async fn run_daemon(config: RunConfig) -> Result<(), SignerError> {
         signer,
         spend,
         chain: client,
+        reconnect_delay: RECONNECT_DELAY,
     };
     runtime.run_forever().await
 }
@@ -292,6 +293,9 @@ pub struct DaemonRuntime<C> {
     signer: LocalSr25519Signer,
     spend: SpendLedger,
     chain: C,
+    /// Production uses [`RECONNECT_DELAY`]. Tests shorten it so a reconnect is
+    /// observable inside their timeout.
+    reconnect_delay: Duration,
 }
 
 impl<C> DaemonRuntime<C>
@@ -304,8 +308,15 @@ where
         // keeps legacy signing working and can never carry a placement
         // authority. A refusal at version 1 is fatal, exactly as before.
         let mut offered_version = PROTOCOL_VERSION;
+        // One reconnect on a v0.3.0 binding that has no token record, after the
+        // leftover token is refused as spent. Cleared once that attempt ends.
+        let mut bind_without_token = false;
+        let mut recordless_fallback_used = false;
         loop {
-            match self.run_socket_once(offered_version).await {
+            match self
+                .run_socket_once(offered_version, bind_without_token)
+                .await
+            {
                 Err(error)
                     if error.is_protocol_version_unsupported()
                         && offered_version > LEGACY_PROTOCOL_VERSION =>
@@ -322,6 +333,22 @@ where
                     continue;
                 }
                 Err(error) if error.is_fatal_handshake() => {
+                    if !recordless_fallback_used
+                        && self
+                            .should_reconnect_on_recordless_binding(&error, bind_without_token)?
+                    {
+                        recordless_fallback_used = true;
+                        bind_without_token = true;
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "level": "warn",
+                                "component": "liskov-self-custody-signer",
+                                "message": "pairing token was refused and the saved binding has no token record; reconnecting on the saved binding",
+                            })
+                        );
+                        continue;
+                    }
                     eprintln!(
                         "{}",
                         json!({
@@ -344,12 +371,17 @@ where
                 }
                 Ok(()) => {}
             }
-            tokio::time::sleep(RECONNECT_DELAY).await;
+            bind_without_token = false;
+            tokio::time::sleep(self.reconnect_delay).await;
         }
     }
 
-    async fn run_socket_once(&self, offered_version: u16) -> Result<(), SignerError> {
-        let url = self.connect_url()?;
+    async fn run_socket_once(
+        &self,
+        offered_version: u16,
+        bind_without_token: bool,
+    ) -> Result<(), SignerError> {
+        let url = self.connect_url(bind_without_token)?;
         let (mut socket, _) = connect_async(url).await.map_err(map_connect_error)?;
         send_envelope(
             &mut socket,
@@ -440,24 +472,96 @@ where
         Ok(())
     }
 
-    fn connect_url(&self) -> Result<String, SignerError> {
+    fn connect_url(&self, bind_without_token: bool) -> Result<String, SignerError> {
         let mut url = Url::parse(&self.config.control_plane_url)
             .map_err(|error| SignerError::Config(format!("invalid controlPlaneUrl: {error}")))?;
-        if let Some(ready) = ReadyBinding::load(&self.config.ready_path)? {
-            url.query_pairs_mut()
-                .clear()
-                .append_pair("org", &ready.organization_id)
-                .append_pair("app", &ready.application_id)
-                .append_pair("address", &ready.address);
-            return Ok(url.to_string());
+        match self.connection_query(bind_without_token)? {
+            ConnectionQuery::Binding(ready) => {
+                url.query_pairs_mut()
+                    .clear()
+                    .append_pair("org", &ready.organization_id)
+                    .append_pair("app", &ready.application_id)
+                    .append_pair("address", &ready.address);
+            }
+            ConnectionQuery::PairingToken(token) => {
+                url.query_pairs_mut()
+                    .clear()
+                    .append_pair("pairingToken", token);
+            }
         }
-        let token = self.config.pairing_token.as_deref().ok_or_else(|| {
-            SignerError::Config("pairingToken is required until paired".to_string())
-        })?;
-        url.query_pairs_mut()
-            .clear()
-            .append_pair("pairingToken", token);
         Ok(url.to_string())
+    }
+
+    /// A supplied token that did not produce the saved binding is sent. A token
+    /// whose digest matches the record beside the binding is spent, and the
+    /// binding is used instead. `bind_without_token` is the one v0.3.0 upgrade
+    /// reconnect, which uses the binding even though no record exists yet.
+    fn connection_query(
+        &self,
+        bind_without_token: bool,
+    ) -> Result<ConnectionQuery<'_>, SignerError> {
+        let binding = ReadyBinding::load(&self.config.ready_path)?;
+        let token = self.config.pairing_token.as_deref();
+        let spent = match token {
+            Some(token) => self.pairing_token_is_spent(token)?,
+            None => false,
+        };
+        if let Some(binding) = binding {
+            if bind_without_token || token.is_none() || spent {
+                return Ok(ConnectionQuery::Binding(binding));
+            }
+        }
+        match token {
+            Some(token) => Ok(ConnectionQuery::PairingToken(token)),
+            None => Err(SignerError::Config(
+                "pairingToken is required until paired".to_string(),
+            )),
+        }
+    }
+
+    fn pairing_token_is_spent(&self, token: &str) -> Result<bool, SignerError> {
+        let Some(record) =
+            SpentPairingToken::load(&spent_pairing_token_path(&self.config.ready_path))?
+        else {
+            return Ok(false);
+        };
+        Ok(record.token_digest == pairing_token_digest(token))
+    }
+
+    /// A v0.3.0 binding has no token record, so a token left in config or the
+    /// environment looks fresh. If the control plane refuses that token as
+    /// spent, reconnect once on the binding instead of exiting.
+    fn should_reconnect_on_recordless_binding(
+        &self,
+        error: &SignerError,
+        bind_without_token: bool,
+    ) -> Result<bool, SignerError> {
+        if bind_without_token {
+            return Ok(false);
+        }
+        let SignerError::FatalHandshake { code, .. } = error else {
+            return Ok(false);
+        };
+        if code != "invalid_pairing_token" && code != "pairing_token_expired" {
+            return Ok(false);
+        }
+        let Some(token) = self.config.pairing_token.as_deref() else {
+            return Ok(false);
+        };
+        if self.pairing_token_is_spent(token)? {
+            return Ok(false);
+        }
+        self.recordless_binding_for_this_signer()
+    }
+
+    fn recordless_binding_for_this_signer(&self) -> Result<bool, SignerError> {
+        let Some(binding) = ReadyBinding::load(&self.config.ready_path)? else {
+            return Ok(false);
+        };
+        if binding.address.trim() != self.signer.address() {
+            return Ok(false);
+        }
+        Ok(SpentPairingToken::load(&spent_pairing_token_path(&self.config.ready_path))?.is_none())
     }
 
     /// The control plane echoes the version it accepted from our hello. Any
@@ -482,6 +586,14 @@ where
             protocol_version: ready.protocol_version,
         };
         atomic_write_json(&self.config.ready_path, &binding)?;
+        // The digest lives outside `*.ready.json`. A key added there would make
+        // a v0.3.0 daemon refuse the binding (`deny_unknown_fields`).
+        if let Some(token) = self.config.pairing_token.as_deref() {
+            let record = SpentPairingToken {
+                token_digest: pairing_token_digest(token),
+            };
+            atomic_write_json(&spent_pairing_token_path(&self.config.ready_path), &record)?;
+        }
         Ok(())
     }
 
@@ -2113,6 +2225,41 @@ fn ready_binding_path(keystore_path: &Path) -> PathBuf {
     keystore_path.with_extension("ready.json")
 }
 
+/// Sibling of `*.ready.json`. Holds a digest of the token that produced the
+/// binding, never the token.
+fn spent_pairing_token_path(ready_path: &Path) -> PathBuf {
+    ready_path.with_extension("pairing-spent.json")
+}
+
+fn pairing_token_digest(token: &str) -> String {
+    let mut hasher = Blake2b512::new();
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+enum ConnectionQuery<'a> {
+    Binding(ReadyBinding),
+    PairingToken(&'a str),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SpentPairingToken {
+    token_digest: String,
+}
+
+impl SpentPairingToken {
+    fn load(path: &Path) -> Result<Option<Self>, SignerError> {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
+                SignerError::Config(format!("invalid pairing token record: {error}"))
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 fn spend_ledger_path(keystore_path: &Path) -> PathBuf {
     keystore_path.with_extension("spend.json")
 }
@@ -2329,6 +2476,7 @@ mod tests {
             signer,
             spend: SpendLedger::new(spend_ledger_path(&keystore_path), spend_limits),
             chain: FakeAcurastClient::new(free_balance),
+            reconnect_delay: Duration::from_millis(20),
         }
     }
 
@@ -2340,6 +2488,114 @@ mod tests {
         runtime.config.control_plane_url = control_plane_url.to_string();
         runtime.config.pairing_token = Some("test-pairing-token".to_string());
         runtime
+    }
+
+    fn write_ready_binding(runtime: &DaemonRuntime<FakeAcurastClient>, application_id: &str) {
+        let binding = ReadyBinding {
+            organization_id: "org-1".to_string(),
+            application_id: application_id.to_string(),
+            address: runtime.signer.address().to_string(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        atomic_write_json(&runtime.config.ready_path, &binding).expect("write binding");
+    }
+
+    fn write_spent_token(runtime: &DaemonRuntime<FakeAcurastClient>, token: &str) {
+        let record = SpentPairingToken {
+            token_digest: pairing_token_digest(token),
+        };
+        atomic_write_json(
+            &spent_pairing_token_path(&runtime.config.ready_path),
+            &record,
+        )
+        .expect("write token record");
+    }
+
+    fn query_pairs(query: &str) -> std::collections::HashMap<String, String> {
+        url::form_urlencoded::parse(query.as_bytes())
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect()
+    }
+
+    fn query_pairs_from_url(url: &str) -> std::collections::HashMap<String, String> {
+        let parsed = Url::parse(url).expect("connect url");
+        query_pairs(parsed.query().unwrap_or(""))
+    }
+
+    fn handshake_rejection(
+        code: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::server::ErrorResponse {
+        use tokio_tungstenite::tungstenite::http::Response;
+        let body = format!(r#"{{"ok":false,"error":"{code}"}}"#);
+        Response::builder()
+            .status(401)
+            .header("Content-Type", "application/json")
+            .header("Content-Length", body.len().to_string())
+            .body(Some(body))
+            .expect("handshake rejection")
+    }
+
+    type PlaneDecide = dyn Fn(&str) -> Result<String, &'static str> + Send + Sync;
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "tokio-tungstenite's handshake Callback returns ErrorResponse by value"
+    )]
+    fn spawn_scripted_plane(
+        listener: tokio::net::TcpListener,
+        queries: Arc<std::sync::Mutex<Vec<String>>>,
+        address: String,
+        decide: Arc<PlaneDecide>,
+    ) {
+        use tokio_tungstenite::tungstenite::handshake::server::Request;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let queries = Arc::clone(&queries);
+                let decide = Arc::clone(&decide);
+                let decision = Arc::new(std::sync::Mutex::new(None));
+                let decision_for_callback = Arc::clone(&decision);
+                let handshake = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    move |request: &Request, response| {
+                        let query = request.uri().query().unwrap_or("").to_string();
+                        let decided = decide(&query);
+                        queries.lock().expect("queries").push(query);
+                        *decision_for_callback.lock().expect("decision") = Some(decided.clone());
+                        match decided {
+                            Ok(_) => Ok(response),
+                            Err(code) => Err(handshake_rejection(code)),
+                        }
+                    },
+                );
+                let Ok(mut socket) = handshake.await else {
+                    continue;
+                };
+                let Some(Ok(application_id)) = decision.lock().expect("decision").clone() else {
+                    continue;
+                };
+                let ready = ServerReady {
+                    organization_id: "org-1".to_string(),
+                    application_id,
+                    address: address.clone(),
+                    protocol_version: PROTOCOL_VERSION,
+                };
+                if let Some(Ok(_hello)) = socket.next().await {
+                    if let Ok(text) = serde_json::to_string(&Envelope::ServerReady(ready)) {
+                        let _ = socket.send(Message::Text(text)).await;
+                    }
+                }
+                let _ = socket.close(None).await;
+            }
+        });
+    }
+
+    fn assert_no_token_text(path: &Path, token: &str) {
+        if let Ok(text) = fs::read_to_string(path) {
+            assert!(
+                !text.contains(token),
+                "stored file must not contain the token"
+            );
+        }
     }
 
     #[test]
@@ -2363,6 +2619,16 @@ mod tests {
         let version = build_version();
         let command = Cli::command().version(version);
         assert!(command.render_version().contains(version));
+    }
+
+    #[test]
+    fn package_version_is_0_3_1() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.1");
+        let rendered = Cli::command().render_version();
+        assert!(
+            rendered.contains("liskov-self-custody-signer 0.3.1"),
+            "version output must name the 0.3.1 package"
+        );
     }
 
     #[test]
@@ -2420,6 +2686,250 @@ mod tests {
         assert!(error.is_fatal_handshake());
         assert!(rendered.contains("invalid_pairing_token"));
         assert!(!rendered.contains("test-pairing-token"));
+    }
+
+    #[test]
+    fn saved_binding_without_a_token_uses_the_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = test_runtime_with_free_balance(dir.path(), Some(1), 1);
+        write_ready_binding(&runtime, "app-old");
+        let pairs = query_pairs_from_url(&runtime.connect_url(false).expect("binding url"));
+        assert_eq!(pairs.get("app").map(String::as_str), Some("app-old"));
+        assert!(pairs.contains_key("org"));
+        assert!(pairs.contains_key("address"));
+        assert!(!pairs.contains_key("pairingToken"));
+    }
+
+    #[test]
+    fn missing_token_and_binding_requires_a_pairing_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = test_runtime_with_free_balance(dir.path(), Some(1), 1);
+        let error = runtime.connect_url(false).expect_err("pairing is required");
+        assert_eq!(error.to_string(), "pairingToken is required until paired");
+    }
+
+    #[test]
+    fn recordless_binding_falls_back_only_for_a_spent_token_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime = test_runtime_with_free_balance(dir.path(), Some(1), 1);
+        write_ready_binding(&runtime, "app-old");
+        runtime.config.pairing_token = Some("leftover-token".to_string());
+        let expired = SignerError::FatalHandshake {
+            code: "pairing_token_expired".to_string(),
+            message: "refused".to_string(),
+        };
+        let invalid = SignerError::FatalHandshake {
+            code: "invalid_pairing_token".to_string(),
+            message: "refused".to_string(),
+        };
+        let not_bound = SignerError::FatalHandshake {
+            code: "signer_not_bound".to_string(),
+            message: "refused".to_string(),
+        };
+        assert!(runtime
+            .should_reconnect_on_recordless_binding(&expired, false)
+            .expect("record loads"));
+        assert!(runtime
+            .should_reconnect_on_recordless_binding(&invalid, false)
+            .expect("record loads"));
+        assert!(!runtime
+            .should_reconnect_on_recordless_binding(&not_bound, false)
+            .expect("record loads"));
+        assert!(!runtime
+            .should_reconnect_on_recordless_binding(&invalid, true)
+            .expect("record loads"));
+
+        let other_address = ReadyBinding {
+            organization_id: "org-1".to_string(),
+            application_id: "app-old".to_string(),
+            address: "5DifferentAddress".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        atomic_write_json(&runtime.config.ready_path, &other_address).expect("binding");
+        assert!(!runtime
+            .should_reconnect_on_recordless_binding(&expired, false)
+            .expect("record loads"));
+
+        write_ready_binding(&runtime, "app-old");
+        write_spent_token(&runtime, "other-token");
+        assert!(!runtime
+            .should_reconnect_on_recordless_binding(&expired, false)
+            .expect("record loads"));
+    }
+
+    #[tokio::test]
+    async fn fresh_pairing_token_replaces_a_saved_binding_and_reconnects_without_it() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control plane");
+        let addr = listener.local_addr().expect("listener addr");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime = test_runtime_dialing(dir.path(), &format!("ws://{addr}"));
+        let token = "fresh-pairing-token";
+        runtime.config.pairing_token = Some(token.to_string());
+        write_ready_binding(&runtime, "app-old");
+        let before = fs::read_to_string(&runtime.config.ready_path).expect("binding");
+        assert!(before.contains("app-old"));
+        assert!(!before.contains("app-new"));
+
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let address = runtime.signer.address().to_string();
+        spawn_scripted_plane(
+            listener,
+            Arc::clone(&queries),
+            address,
+            Arc::new(|query: &str| {
+                let pairs = query_pairs(query);
+                if pairs.contains_key("pairingToken") {
+                    Ok("app-new".to_string())
+                } else {
+                    Err("signer_not_bound")
+                }
+            }),
+        );
+
+        let error = tokio::time::timeout(Duration::from_secs(2), runtime.run_forever())
+            .await
+            .expect("the injected delay lets the reconnect happen inside the timeout")
+            .expect_err("the binding reconnect is refused, so the run ends");
+        let rendered = error.to_string();
+        assert!(error.is_fatal_handshake());
+        assert!(rendered.contains("signer_not_bound"));
+        assert!(!rendered.contains(token));
+
+        let seen = queries.lock().expect("queries").clone();
+        assert!(seen.len() >= 2, "server.ready is followed by a reconnect");
+        let first = query_pairs(&seen[0]);
+        assert!(first.contains_key("pairingToken"));
+        assert!(!first.contains_key("org"));
+        assert!(!first.contains_key("app"));
+        assert!(!first.contains_key("address"));
+        assert!(
+            first.get("pairingToken").map(String::as_str) == Some(token),
+            "the first connection carries the supplied token"
+        );
+        for later in &seen[1..] {
+            let pairs = query_pairs(later);
+            assert_eq!(pairs.get("app").map(String::as_str), Some("app-new"));
+            assert!(pairs.contains_key("org"));
+            assert!(pairs.contains_key("address"));
+            assert!(!pairs.contains_key("pairingToken"));
+        }
+
+        let ready_path = dir.path().join("signer.ready.json");
+        let after = fs::read_to_string(&ready_path).expect("updated binding");
+        assert!(after.contains("app-new"));
+        assert!(!after.contains("app-old"));
+        assert_no_token_text(&ready_path, token);
+        let spent_path = spent_pairing_token_path(&ready_path);
+        assert_no_token_text(&spent_path, token);
+
+        let mut restarted = test_runtime_dialing(dir.path(), &format!("ws://{addr}"));
+        restarted.config.pairing_token = Some(token.to_string());
+        let pairs = query_pairs_from_url(&restarted.connect_url(false).expect("restart url"));
+        assert_eq!(pairs.get("app").map(String::as_str), Some("app-new"));
+        assert!(!pairs.contains_key("pairingToken"));
+    }
+
+    #[tokio::test]
+    async fn recordless_v0_3_0_binding_reconnects_once_when_the_leftover_token_is_refused() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control plane");
+        let addr = listener.local_addr().expect("listener addr");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime = test_runtime_dialing(dir.path(), &format!("ws://{addr}"));
+        let token = "leftover-pairing-token";
+        runtime.config.pairing_token = Some(token.to_string());
+        write_ready_binding(&runtime, "app-old");
+        let address = runtime.signer.address().to_string();
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        spawn_scripted_plane(
+            listener,
+            Arc::clone(&queries),
+            address,
+            Arc::new(|query: &str| {
+                let pairs = query_pairs(query);
+                if pairs.contains_key("pairingToken") {
+                    Err("invalid_pairing_token")
+                } else {
+                    Ok("app-old".to_string())
+                }
+            }),
+        );
+
+        let running = tokio::spawn(runtime.run_forever());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while queries.lock().expect("queries").len() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let seen = queries.lock().expect("queries").clone();
+        assert!(
+            seen.len() >= 2,
+            "the refusal reconnects on the saved binding"
+        );
+        assert!(query_pairs(&seen[0]).contains_key("pairingToken"));
+        assert!(!query_pairs(&seen[0]).contains_key("app"));
+        let second = query_pairs(&seen[1]);
+        assert_eq!(second.get("app").map(String::as_str), Some("app-old"));
+        assert!(!second.contains_key("pairingToken"));
+        assert!(
+            !running.is_finished(),
+            "the spent-token refusal is not fatal for a record-less binding"
+        );
+
+        let ready_path = dir.path().join("signer.ready.json");
+        let spent_path = spent_pairing_token_path(&ready_path);
+        let record_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !spent_path.exists() && tokio::time::Instant::now() < record_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_no_token_text(&ready_path, token);
+        assert_no_token_text(&spent_path, token);
+        assert!(spent_path.exists(), "server.ready writes the token record");
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn refused_fresh_token_leaves_the_saved_binding_and_exits() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control plane");
+        let addr = listener.local_addr().expect("listener addr");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime = test_runtime_dialing(dir.path(), &format!("ws://{addr}"));
+        let token = "rejected-pairing-token";
+        runtime.config.pairing_token = Some(token.to_string());
+        write_ready_binding(&runtime, "app-old");
+        write_spent_token(&runtime, "already-spent-token");
+        let ready_path = runtime.config.ready_path.clone();
+        let before = fs::read(&ready_path).expect("binding bytes");
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        spawn_scripted_plane(
+            listener,
+            Arc::clone(&queries),
+            runtime.signer.address().to_string(),
+            Arc::new(|_query: &str| Err("invalid_pairing_token")),
+        );
+
+        let error = tokio::time::timeout(Duration::from_secs(2), runtime.run_forever())
+            .await
+            .expect("a refused fresh token exits without the reconnect delay")
+            .expect_err("the refusal is fatal");
+        let rendered = error.to_string();
+        assert!(error.is_fatal_handshake());
+        assert!(rendered.contains("invalid_pairing_token"));
+        assert!(!rendered.contains(token));
+        assert_eq!(fs::read(&ready_path).expect("binding bytes"), before);
+        assert_eq!(queries.lock().expect("queries").len(), 1);
+        assert_no_token_text(&ready_path, token);
+        assert_no_token_text(&spent_pairing_token_path(&ready_path), token);
     }
 
     #[tokio::test]
